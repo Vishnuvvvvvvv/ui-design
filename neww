@@ -1,0 +1,878 @@
+Implementation Upgrade Specification
+
+Insurance Underwriting Conversational Assistant — LangGraph
+
+1. Objective
+
+I already have a working POC for an insurance underwriting conversational assistant.
+
+The current implementation uses a relatively linear LangGraph workflow that retrieves questions and answer options from the backend and presents them to an advisor one at a time.
+
+I want to upgrade this implementation to support a more intelligent, stateful conversational workflow.
+
+First inspect the existing codebase. Do not replace the POC unnecessarily. Understand its existing LangGraph graph, state, procedure integrations, XML request construction, API endpoints and frontend before making changes.
+
+The upgraded application must support:
+
+Natural-language answers instead of requiring predefined option selection.
+
+One question presented to the advisor at a time.
+
+Initial customer information extraction.
+
+Multiple pieces of information in a single advisor message.
+
+Corrections to previously answered questions at any point.
+
+Dynamic question branching based on the database procedure's responses.
+
+Preservation and possible reuse of downstream answers after corrections.
+
+Conversation history and structured answer history.
+
+Final summary and advisor confirmation.
+
+Final underwriting assessment using the assessment stored procedure.
+
+2. Important existing backend architecture
+
+This is the most important implementation constraint.
+
+The questions and underwriting rules are already maintained in the existing backend database and rules engine.
+
+We have two existing stored procedures:
+
+GetQuestionRequestData — retrieves currently applicable questions and their answer options.
+
+GetAssessment — performs the final underwriting assessment.
+
+Both procedures accept XML input and return structured results.
+
+
+
+The database procedures are the source of truth for:
+
+Which questions are currently open.
+
+Which questions become available based on previous answers.
+
+Which answer options are available.
+
+Which questions are applicable to the submitted customer and coverage information.
+
+Final underwriting decisions, coverage and premium calculations.
+
+LangGraph must maintain the conversation state, construct the correct XML requests, interpret advisor messages, invoke the procedures and orchestrate the resulting workflow.
+
+3. Understanding the two procedure calls
+
+A. GetQuestionRequestData — question retrieval
+
+The procedure receives an XML request containing information such as:
+
+Request metadata.
+
+Category and level.
+
+Username and effective date.
+
+Coverage class and coverage information.
+
+Assessment class group.
+
+Customer personal assessment/profile information.
+
+Previously committed question answers.
+
+A simplified illustrative structure:
+
+<questionsRequest
+    callType="IMMEDIATE"
+    categoryID="215"
+    level="1"
+    username="uw_reader"
+    effectiveDate="2026-11-04"
+    uwClass="STD">
+
+    <coverageClass
+        coverageClassCode="LF"
+        sumAtRisk="100000"
+        policyTerm="10">
+
+        <assessmentClassGroup assessmentClassGroupID="1"/>
+    </coverageClass>
+
+    <personalAssessment
+        age="37"
+        gender="F"
+        bmi="33.95"
+        smokerStatus="1"
+        occupationRuleCodes="ACC"/>
+
+    <answerDetails
+        questionID="6156"
+        answerCode="1"
+        answerValue="1"
+        dataType=""
+        openText=""
+        instanceReference=""
+        parentInstanceReference=""/>
+
+</questionsRequest>
+
+The exact XML schema, namespaces, attributes and required fields must be taken from the existing POC and procedure integration. The example above is illustrative, not a replacement for the actual contract.
+
+The procedure can return multiple currently open questions and associated answer options, along with other result sets such as formats, short lists, aliases and question definitions.
+
+Important distinction:
+
+The procedure does not necessarily return the complete future decision tree.
+
+It returns questions that are currently open based on the inputs supplied.
+
+After an answer is committed, the application calls the procedure again with the updated accumulated answers. The procedure then determines which questions are currently open.
+
+For example:
+
+Initial procedure call:
+
+Currently open:
+Q1: Has the customer raised cholesterol?
+
+Advisor answers: Yes.
+
+Second procedure call:
+
+Previously committed:
+Q1 = Yes
+
+Currently open:
+Q2: Has the customer attended a specialist clinic?
+Q3: Is the customer taking cholesterol medication?
+
+Advisor answers Q2.
+
+Third procedure call:
+
+Previously committed:
+Q1 = Yes
+Q2 = No
+
+Currently open:
+Questions returned according to the database's updated rules.
+
+The actual question IDs, options and branching behaviour must come from the live procedure response. Do not hardcode the illustrative questions above.
+
+Although the procedure may return multiple open questions, the React interface must continue presenting only one question at a time.
+
+B. GetAssessment — final assessment
+
+The assessment procedure receives a separate XML request containing the accumulated underwriting information.
+
+It may include:
+
+Request metadata.
+
+Effective date and underwriting class.
+
+Coverage classes and policy terms.
+
+Assessment classes.
+
+Coverage risk information.
+
+Customer personal assessment information.
+
+All applicable committed question responses.
+
+Required answer codes, answer values and reference fields.
+
+Other fields required by the actual procedure contract.
+
+Illustrative structure:
+
+<assessmentRequest
+    effectiveDate="2026-11-04"
+    username="uw_reader"
+    uwClass="STD">
+
+    <coverageClass
+        coverageClass="LF"
+        policyTerm="10"/>
+
+    <assessmentClass
+        coverageClass="LF"
+        assessmentClass="1"/>
+
+    <coverageRisk
+        coverageClass="LF"
+        riskSegno="1">
+
+        <coverageRiskOption uwOptionType="LV">
+            <riskBasis
+                assessmentClass="1"
+                sumAssured="100000"
+                BenefitVariation="0"/>
+        </coverageRiskOption>
+    </coverageRisk>
+
+    <assessmentPersonal
+        gender="F"
+        age="37"
+        bmi="33.95"
+        smokerStatus="1"
+        smokerQuotient="0"
+        cholesterol="7.5"
+        onTreatment="1"
+        hbA1c="4.6"
+        diabetesStatus="0"
+        occupationCode="ACC"/>
+
+    <questionResponse
+        questionID="6156"
+        answerCode="1"
+        instanceReference=""
+        parentInstanceReference=""/>
+
+</assessmentRequest>
+
+This is illustrative. Preserve the actual XML schema and all required attributes from the existing integration.
+
+The assessment procedure is the source of truth for the final decision, including applicable failures, reasons, loading terms, premiums and coverage outcomes.
+
+Do not implement assessment rules independently in Python or ask the LLM to decide whether the customer should be accepted or declined.
+
+Python should only construct the valid assessment request, invoke the procedure and parse its response.
+
+4. Persistence and conversation management
+
+This is a POC. No external persistence database is required for the LangGraph conversation state.
+
+Use:
+
+InMemorySaver as the LangGraph checkpointer.
+
+One shared compiled graph.
+
+One active customer conversation at a time.
+
+One fixed thread ID, such as active_customer_conversation.
+
+When the advisor clicks New Chat:
+
+Discard the previous customer conversation.
+
+Reset customer profile and conversation history.
+
+Clear current and archived answers.
+
+Reset question tracking and procedure input state.
+
+Clear the previous assessment.
+
+Reset the checkpointer for the active conversation.
+
+Initialize a fresh ClaimState.
+
+For this POC, recreating the InMemorySaver and recompiling the graph is an acceptable reset strategy, provided it is synchronized with incoming requests.
+
+Do not create a separate conversation thread for every customer when the intended workflow is one active customer at a time.
+
+The checkpointer preserves graph state between requests. It does not automatically decide which answers are valid after a correction. That responsibility belongs to ClaimState and the application logic.
+
+5. Recommended LangGraph workflow
+
+Keep the graph practical. Avoid unnecessary agents and excessive node fragmentation.
+
+Initial conversation
+
+N0. initialize_session (Python)
+
+Initialize ClaimState.
+
+Reset previous conversation information.
+
+Set session status to active.
+
+N1. initial_information_extraction (LLM)
+
+Extract customer information from the initial advisor message.
+
+Examples:
+
+Age.
+
+Gender.
+
+Occupation.
+
+Medical information.
+
+Family history.
+
+Lifestyle information.
+
+Coverage-related information.
+
+Store extracted facts in state.
+
+The LLM should extract information without inventing answers.
+
+N2. prepare_customer_context (Python)
+
+Validate and normalize extracted profile values.
+
+Store customer profile information.
+
+Prepare the common XML request context.
+
+Identify the required initial category, coverage and other procedure inputs.
+
+Identify which extracted facts can be confidently represented as committed question answers.
+
+Do not assume that a profile fact automatically corresponds to a question answer. Use actual question IDs and answer mappings when available.
+
+N3. request_question_node (Python — procedure integration)
+
+Implement the function:
+
+requestQuestion(state)
+
+Its responsibility is to:
+
+Construct the XML request for GetQuestionRequestData.
+
+Include customer profile, coverage and request metadata.
+
+Include all currently valid committed question answers.
+
+Invoke the existing stored procedure.
+
+Parse its multiple result sets.
+
+Extract currently open questions and their answer options.
+
+Select the first unanswered applicable question.
+
+Return exactly one question for presentation.
+
+Expected application-level result:
+
+{
+    "question_id": "6156",
+    "question_text": "Has the customer raised cholesterol?",
+    "answer_options": [
+        {
+            "answer_code": "1",
+            "label": "Yes"
+        },
+        {
+            "answer_code": "0",
+            "label": "No"
+        }
+    ]
+}
+
+The example is illustrative. Use the actual procedure response fields.
+
+Store:
+
+The currently presented question.
+
+The complete procedure response or the necessary parsed data for the current retrieval cycle.
+
+Any additional metadata required to interpret the selected question.
+
+The procedure may return multiple open questions. Do not present all of them to React.
+
+Important: The function must be called again after each committed answer because the database may return a different set of currently open questions.
+
+Advisor response processing
+
+N4. understand_advisor_message (LLM)
+
+Receive the advisor's natural-language message and identify the intent.
+
+Possible intents:
+
+Answer current question.
+
+Correct a previously answered question.
+
+Provide additional customer information.
+
+Skip or defer a question.
+
+Clarify a previous response.
+
+Request a summary.
+
+Ask a general question.
+
+A single message can contain multiple actions.
+
+Example:
+
+"The customer has raised cholesterol, visited a specialist clinic, and is currently taking medication."
+
+The LLM should extract the relevant information and propose mappings to known question IDs where possible.
+
+The LLM must not assume that it knows every possible question. It only has access to questions returned so far and the information stored in state.
+
+If additional information refers to a question not yet retrieved, preserve it as a raw fact for later reconciliation.
+
+N5. resolve_and_validate_actions (Python, with LLM interpretation)
+
+Resolve the proposed actions against:
+
+The current presented question.
+
+Previously presented questions.
+
+Stored answer records.
+
+Available question and option metadata.
+
+The advisor's explicit correction references.
+
+Validate answer codes, values, data types and target question IDs.
+
+If the advisor says "No, never", map it to the appropriate answer option for the current question.
+
+If the advisor says "Actually, change the previous cholesterol answer to No", identify the actual earlier question and validate the new answer against its available options.
+
+If the correction target is ambiguous, ask for clarification rather than guessing.
+
+Do not allow the LLM to write directly to the final answer state.
+
+N6. apply_state_updates (Python)
+
+Apply validated actions.
+
+For a normal answer:
+
+Add or update the committed answer.
+
+Record the source message and question ID.
+
+Mark the question answered.
+
+Append an answer event.
+
+For additional information:
+
+Preserve the raw fact.
+
+Store mapped facts where reliable.
+
+Do not fabricate an answer code for a question that has not yet been retrieved.
+
+For a correction:
+
+Preserve the old answer in answer history.
+
+Update the corrected answer.
+
+Record the correction event.
+
+Mark assessment as stale.
+
+For a skip or defer:
+
+Preserve the appropriate status.
+
+Do not convert an unknown or deferred answer into No.
+
+Follow the existing procedure contract for omitted, assumed or default answers.
+
+Correction and downstream handling
+
+N7. detect_change_impact (Python)
+
+Determine whether the update is:
+
+A normal answer.
+
+Additional information.
+
+A correction to an earlier answer.
+
+A correction that may affect downstream questions.
+
+Do not try to reconstruct the complete database branching logic locally.
+
+The actual downstream question path must be rediscovered by invoking GetQuestionRequestData with the corrected accumulated answers.
+
+N8. archive_downstream_answers (Python)
+
+When a branch-controlling answer is corrected, do not permanently delete answers collected after it.
+
+Example:
+
+Previously collected:
+
+Q1 → Q2 → Q3 → Q4 (Yes) → Q5 → Q6 → Q7
+
+Advisor corrects Q4 to No.
+
+The application should:
+
+Identify the correction point.
+
+Preserve the answers to downstream questions Q5, Q6 and Q7 in archived_downstream_answers.
+
+Remove these answers from the active committed answer set used to construct the next procedure request.
+
+Preserve their original answer events.
+
+Commit the corrected Q4 answer.
+
+Reinvoke GetQuestionRequestData using the corrected active answers.
+
+The procedure then returns the questions currently open under the corrected inputs.
+
+For example:
+
+Corrected procedure request:
+
+Q1
+Q2
+Q3
+Q4 = No
+
+Procedure response:
+
+Q5 is no longer open.
+Q8 is now open.
+Q9 is now open.
+
+These are illustrative IDs and branches; the actual result comes from the procedure.
+
+Important: Do not assume that the procedure returns every future question or the complete decision tree.
+
+It only returns questions currently open for the supplied XML inputs.
+
+N9. reconcile_archived_answers (Python)
+
+Compare the procedure's newly returned questions with the archived answers.
+
+For each archived answer:
+
+If the corresponding question is currently open again, verify that the question meaning, answer options and context are compatible.
+
+If compatible, restore the answer to the active committed answer set.
+
+If it is not currently open, keep it archived.
+
+If the same question ID now represents a different context or instance, do not blindly reuse its old answer.
+
+If a previously archived answer is restored, invoke the question procedure again with the updated committed answers to discover the next currently open questions.
+
+Use questionID, instanceReference and parentInstanceReference where applicable to distinguish repeated or dependent question instances.
+
+The active answer set supplied to the procedure must contain only answers currently considered valid.
+
+The archived answers remain available for potential reuse and audit, but must never be submitted as committed answers until revalidated.
+
+N10. check_next_step (Python)
+
+If the latest procedure response contains an unanswered applicable question, present the next question.
+
+If the returned questions have already been answered or safely restored, continue processing the currently open set.
+
+If no currently open question remains, determine whether another selected category or coverage combination still requires a procedure call.
+
+If all required collection is complete, move to final review.
+
+Do not conclude that the entire underwriting questionnaire is complete merely because one procedure call returned no questions for one category and coverage combination.
+
+Final review and assessment
+
+N11. present_final_summary (LLM)
+
+Summarize the current customer information and committed answers.
+
+Ask the advisor to confirm or edit the collected information.
+
+If the advisor edits an answer, route it through the same interpretation, validation, state-update and downstream-reconciliation workflow.
+
+Regenerate the summary and obtain confirmation again after the edit.
+
+N12. final_assessment (Python — procedure integration)
+
+Implement:
+
+getAssessment(state)
+
+Responsibilities:
+
+Verify that all required collection steps are complete.
+
+Construct the XML request using the actual GetAssessment schema.
+
+Include the correct customer profile.
+
+Include coverage classes and assessment class groups.
+
+Include coverage risk and personal assessment information.
+
+Include all current valid committed question responses.
+
+Exclude archived, superseded and invalidated answers.
+
+Include required assumed/default values only according to the existing procedure contract.
+
+Invoke the assessment stored procedure.
+
+Parse all relevant result sets, including failures, reasons, loading terms and other returned information.
+
+Store the assessment response in ClaimState.
+
+Do not implement local underwriting decision rules.
+
+The database assessment procedure determines the final outcome.
+
+N13. present_final_output (LLM / response formatting)
+
+Present the actual procedure result to the advisor in a readable format.
+
+Possible information includes:
+
+Assessment decision.
+
+Acceptance or decline status.
+
+Manual review status, if returned.
+
+Coverage information.
+
+Premium and loading information.
+
+Failure reasons and underwriting reasons.
+
+Do not invent any missing assessment fields or outcomes.
+
+6. ClaimState design
+
+Update state.py using a TypedDict-based ClaimState.
+
+The state must preserve both the conversation and the exact inputs needed to reconstruct procedure calls.
+
+Recommended structure:
+
+from typing import TypedDict, Annotated, Optional, Any
+from langchain_core.messages import AnyMessage
+from langgraph.graph.message import add_messages
+
+
+class ClaimState(TypedDict):
+
+    # Session
+    case_id: str
+    session_status: str
+    phase: str
+
+    # Conversation history
+    messages: Annotated[list[AnyMessage], add_messages]
+    current_turn_id: str
+    last_user_message: str
+
+    # Customer and underwriting context
+    profile: dict
+    coverage_context: dict
+    request_context: dict
+    selected_categories: list
+    selected_coverages: list
+    current_category: Optional[str]
+    current_coverage: Optional[str]
+
+    # Extracted facts
+    raw_facts: list
+    mapped_facts: dict
+    unmapped_facts: list
+
+    # Procedure request context
+    question_request_context: dict
+    assessment_request_context: dict
+
+    # Procedure response
+    last_question_procedure_response: Optional[dict]
+    currently_open_questions: list
+    current_question_index: int
+    presented_question: Optional[dict]
+    last_presented_question_id: Optional[str]
+
+    # Active committed answers
+    answers: dict
+
+    # Answer history
+    answer_events: list
+
+    # Answers invalidated by corrections
+    archived_downstream_answers: dict
+
+    # Advisor message interpretation
+    current_turn_actions: list
+    unresolved_actions: list
+    validation_errors: list
+    pending_clarification: Optional[dict]
+
+    # Correction tracking
+    correction_target: Optional[dict]
+    correction_pending: bool
+    affected_question_ids: list
+
+    # Procedure execution
+    question_procedure_call_id: Optional[str]
+    assessment_procedure_call_id: Optional[str]
+    procedure_errors: list
+
+    # Final review
+    summary_preview: Optional[dict]
+    advisor_confirmation_status: str
+
+    # Assessment
+    assessment: Optional[dict]
+    assessment_stale: bool
+
+Adjust field types to the existing code and actual procedure response structure.
+
+Not every field must be stored if it can be safely derived. Avoid duplicating large procedure responses unnecessarily.
+
+Create a factory function:
+
+def create_initial_state(case_id: str) -> ClaimState:
+    ...
+
+Ensure all fields are initialized.
+
+7. How the state should evolve
+
+The following is the expected lifecycle.
+
+Initial customer description
+
+Advisor:
+
+"I am reviewing a 37-year-old female customer."
+
+State:
+
+profile is populated.
+
+raw_facts contains extracted information.
+
+messages contains the initial message.
+
+First procedure call
+
+requestQuestion(state) constructs the XML request and calls GetQuestionRequestData.
+
+The returned open questions are stored in currently_open_questions.
+
+Only the first unanswered question is stored in presented_question and returned to React.
+
+Append the assistant's displayed question to messages.
+
+Advisor response
+
+Advisor:
+
+"Yes."
+
+The new user message is appended to messages.
+
+The LLM interprets the response against presented_question.
+
+Python validates the selected answer code and updates:
+
+answers
+
+question_status or equivalent tracking
+
+answer_events
+
+Next question
+
+Call GetQuestionRequestData again with the updated accumulated committed answers.
+
+The procedure determines which questions are currently open.
+
+Select one unanswered question and present it.
+
+Repeat until the collection scope is complete.
+
+Correction at a later turn
+
+Advisor:
+
+"Actually, the answer to the cholesterol question should be No."
+
+The LLM resolves the target question using conversation history and structured answer history.
+
+Python validates the correction.
+
+The previous answer is preserved in answer_events.
+
+Affected downstream answers are moved to archived_downstream_answers.
+
+The corrected active answer set is used to reconstruct the XML request.
+
+Call GetQuestionRequestData again.
+
+The database determines the new currently open questions.
+
+Reconcile the archived answers with the returned questions, restoring only compatible answers.
+
+Continue one question at a time.
+
+8. Conversation history and structured answer history
+
+Maintain two distinct histories.
+
+A. messages — conversation transcript
+
+Example:
+
+Advisor: The customer has raised cholesterol.
+
+Assistant: Is the customer taking cholesterol medication?
+
+Advisor: Yes, currently taking medication.
+
+Assistant: Has the customer attended a specialist clinic?
+
+Advisor: No.
+
+Advisor: Actually, the medication answer should be No.
+
+Update the transcript when each message is received or presented.
+
+Use add_messages with unique message IDs to avoid duplicate messages during graph resumes.
+
+B. answer_events — structured answer history
+
+Example:
+
+[
+    {
+        "question_id": "6156",
+        "old_value": None,
+        "new_value": "1",
+        "event_type": "answer",
+        "turn_id": "TURN_001"
+    },
+    {
+        "question_id": "6156",
+        "old_value": "1",
+        "new_value": "0",
+        "event_type": "correction",
+        "turn_id": "TURN_005"
+    }
+]
+
+Include the question ID, answer code, answer value, instance references where applicable, source message, event type and timestamp.
+
+Do not overwrite historical events.
+
+The active answers dictionary should contain the currently valid committed answers that are eligible for subsequent procedure requests and assessment.
