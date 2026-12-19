@@ -876,3 +876,79 @@ Include the question ID, answer code, answer value, instance references where ap
 Do not overwrite historical events.
 
 The active answers dictionary should contain the currently valid committed answers that are eligible for subsequent procedure requests and assessment.
+
+
+
+
+### Strict Context Retrieval and Information Reuse
+
+The system must retain all previously collected customer information in ClaimState so that it can be reused when future questions are returned by `GetQuestionRequestData`.
+
+**Do not send the entire conversation transcript to the LLM on every turn.**
+
+Instead:
+- Maintain the full conversation in `messages`.
+- Maintain structured customer information in `raw_facts` and `mapped_facts`.
+- Maintain currently valid answers in `answers`.
+- Maintain historical answers and corrections in `answer_events`.
+- Retrieve only the relevant facts and conversation context required for the current question or correction.
+
+#### Reusing previously collected information
+
+When the database procedure returns a new question, check whether the answer is already explicitly available in the collected information.
+
+The LLM may propose an answer mapping, but the application must apply a strict evidence-based validation policy.
+
+Automatically reuse an existing fact only when:
+1. It directly answers the newly returned question.
+2. Its meaning is equivalent to the question's requirement.
+3. The customer and subject match.
+4. The relevant time period and context match.
+5. The value and answer type are compatible.
+6. The information is confirmed and has not been superseded.
+7. The mapping to the actual returned answer option is unambiguous.
+
+Do not infer an answer merely because two questions are semantically similar or concern the same medical condition.
+
+Examples:
+
+- "Diagnosed with asthma at age 30" can answer "At what age was asthma diagnosed?"
+- "Has asthma" cannot answer "Does the customer currently use an inhaler?"
+- "Takes medication" cannot automatically answer "Is the customer taking cholesterol medication?"
+- "Has diabetes" cannot answer "Is the customer currently receiving treatment for diabetes?"
+
+Use a strict 100%-evidence requirement for automatic reuse. The LLM's self-reported confidence alone must never be treated as proof of correctness.
+
+If the answer is not fully supported, leave the question unanswered and present it to the advisor.
+
+#### Interaction with the database procedure
+
+The application cannot know all future questions because `GetQuestionRequestData` returns only currently open questions.
+
+Therefore:
+
+1. Preserve facts even when their corresponding questions have not yet been returned.
+2. When new questions are returned, retrieve potentially relevant stored facts.
+3. Check whether any fact exactly answers a returned question.
+4. Validate the proposed answer against the actual question and answer options.
+5. If valid, prepopulate the answer and include it in the next procedure request without unnecessarily asking the advisor.
+6. If uncertain, present the question to the advisor.
+7. Repeat this process as the procedure exposes additional questions.
+
+Do not invent question IDs or answer codes for questions that have not yet been returned.
+
+The database procedure remains the authority on question applicability and progression.
+
+#### Correction awareness
+
+When an advisor corrects previously provided information:
+
+- Update the current fact or answer.
+- Preserve the original value in `answer_events`.
+- Mark superseded facts as no longer eligible for reuse.
+- Reconsider any prepopulated answers that depended on the corrected fact.
+- Reinvoke `GetQuestionRequestData` using the corrected active answers.
+
+An answer derived from a superseded fact must not remain active merely because it was previously prepopulated.
+
+**Core principle:** Remember everything, retrieve only what is relevant, automatically reuse only information that directly and unambiguously answers the question, and ask the advisor whenever correctness is uncertain.
